@@ -9,8 +9,12 @@
 --
 -- Install: copy to SD card /SCRIPTS/TOOLS/fpv-finder.lua, then SYS -> Tools.
 -- Keys:    wheel = signal source (RX / TX), ENTER = sound on/off, RTN = exit.
---          PAGE = switch between the finder and the VTX page. On the VTX page
---          ENTER = VTX off / back on (Betaflight only), RTN = back to finder.
+--          PAGE = finder / GPS / VTX page. On the VTX page ENTER = VTX off /
+--          back on (Betaflight only). RTN = back to the finder.
+--
+-- The GPS page shows how far and in which direction the drone is from its
+-- takeoff point, and a QR code that opens the position on a phone. The position
+-- is live, or the one saved by flight.lua (Flight Report) before the loss.
 --
 -- VTX off means pit mode, or the lowest power level if the VTX has no usable
 -- pit mode. Nothing is saved to the flight controller's flash, so a battery
@@ -499,11 +503,298 @@ local function drawLeaving()
   end
 end
 
-local onVtxPage = false
+-- ---------- GPS page ----------
+local GPS_FILE = "/SCRIPTS/TOOLS/lastgps.dat" -- written by flight.lua
+local MIN_SATS = 5
+local QR_SIZE = 29        -- QR version 3, error correction L
+local QR_DATA = 55        -- data bytes, 53 of them for text
+local QR_CHECK = 15       -- error correction bytes
 
-local function isPageKey(event)
-  return event ~= 0 and (event == EVT_VIRTUAL_NEXT_PAGE
-    or event == EVT_VIRTUAL_PREV_PAGE)
+local gpsLat, gpsLon = nil, nil
+local homeLat, homeLon = nil, nil
+local gpsWhen = nil       -- "LIVE" or the time of the saved position
+local qr = nil            -- modules by y * QR_SIZE + x + 1, 1 = dark
+local qrLat, qrLon = nil, nil
+local qrTime = 0
+
+local function loadGps()
+  local f = io.open(GPS_FILE, "r")
+  if not f then
+    return
+  end
+  local v = {}
+  for i = 1, 6 do
+    v[i] = tonumber(io.read(f, i <= 4 and 10 or 6))
+    if not v[i] then
+      break
+    end
+  end
+  io.close(f)
+  if #v < 6 then
+    return
+  end
+  for i = 1, 4 do
+    v[i] = (v[i] - 1500000000) / 1000000
+    if v[i] < -180 or v[i] > 180 then
+      return
+    end
+  end
+  gpsLat, gpsLon = v[1], v[2]
+  if v[3] ~= 0 or v[4] ~= 0 then
+    homeLat, homeLon = v[3], v[4]
+  end
+  local date, clock = v[5] - 100000, v[6] - 100000
+  gpsWhen = string.format("%02d-%02d %02d:%02d", math.floor(date / 100),
+    date % 100, math.floor(clock / 100), clock % 100)
+end
+
+local function readGps()
+  local gps = getValue("GPS")
+  local sats = getValue("Sats")
+  if type(gps) == "table" and gps.lat and gps.lon
+    and (gps.lat ~= 0 or gps.lon ~= 0)
+    and type(sats) == "number" and sats >= MIN_SATS then
+    gpsLat, gpsLon = gps.lat, gps.lon
+    gpsWhen = "LIVE"
+  elseif gpsWhen == "LIVE" then
+    gpsWhen = "LAST SEEN"
+  end
+end
+
+-- Product of two numbers in the field that QR error correction uses
+local function gfMul(a, b)
+  local res = 0
+  while b > 0 do
+    if b % 2 == 1 then
+      res = bit32.bxor(res, a)
+    end
+    a = a * 2
+    if a > 255 then
+      a = bit32.bxor(a, 285)
+    end
+    b = math.floor(b / 2)
+  end
+  return res
+end
+
+local function qrBytes(text)
+  -- header: 4 bits "byte mode", 8 bits length, then the text, all shifted by
+  -- 4 bits, then padding
+  local out = {}
+  local carry = 4
+  local function put(v)
+    out[#out + 1] = carry * 16 + math.floor(v / 16)
+    carry = v % 16
+  end
+  put(#text)
+  for i = 1, #text do
+    put(string.byte(text, i))
+  end
+  out[#out + 1] = carry * 16
+  local pad = 236
+  while #out < QR_DATA do
+    out[#out + 1] = pad
+    pad = 253 - pad -- 236, 17, 236 ...
+  end
+
+  -- generator polynomial, highest power (always 1) left out
+  local gen = {}
+  for i = 1, QR_CHECK do
+    gen[i] = i == QR_CHECK and 1 or 0
+  end
+  local root = 1
+  for _ = 1, QR_CHECK do
+    for j = 1, QR_CHECK do
+      gen[j] = gfMul(gen[j], root)
+      if j < QR_CHECK then
+        gen[j] = bit32.bxor(gen[j], gen[j + 1])
+      end
+    end
+    root = gfMul(root, 2)
+  end
+  local rest = {}
+  for i = 1, QR_CHECK do
+    rest[i] = 0
+  end
+  for i = 1, QR_DATA do
+    local factor = bit32.bxor(out[i], rest[1])
+    for j = 1, QR_CHECK do
+      rest[j] = bit32.bxor(rest[j + 1] or 0, gfMul(gen[j], factor))
+    end
+  end
+  for i = 1, QR_CHECK do
+    out[QR_DATA + i] = rest[i]
+  end
+  return out
+end
+
+local function buildQr(text)
+  local m = {}
+  local size = QR_SIZE
+  for i = 1, size * size do
+    m[i] = -1 -- free
+  end
+  local function set(x, y, dark)
+    if x >= 0 and x < size and y >= 0 and y < size then
+      m[y * size + x + 1] = dark and 1 or 0
+    end
+  end
+  for i = 8, size - 9 do -- timing lines
+    set(i, 6, i % 2 == 0)
+    set(6, i, i % 2 == 0)
+  end
+  for dy = -4, 4 do -- three corner squares with a light border
+    for dx = -4, 4 do
+      local d = math.max(math.abs(dx), math.abs(dy))
+      local dark = d ~= 2 and d ~= 4
+      set(3 + dx, 3 + dy, dark)
+      set(size - 4 + dx, 3 + dy, dark)
+      set(3 + dx, size - 4 + dy, dark)
+    end
+  end
+  for dy = -2, 2 do -- small square
+    for dx = -2, 2 do
+      set(22 + dx, 22 + dy, math.max(math.abs(dx), math.abs(dy)) ~= 1)
+    end
+  end
+  -- format: level L, mask 0. Bit 0 first.
+  local format = 30660
+  for i = 0, 14 do
+    local dark = format % 2 == 1
+    format = math.floor(format / 2)
+    if i < 6 then
+      set(8, i, dark)
+    elseif i < 8 then
+      set(8, i + 1, dark)
+    elseif i == 8 then
+      set(7, 8, dark)
+    else
+      set(14 - i, 8, dark)
+    end
+    if i < 8 then
+      set(size - 1 - i, 8, dark)
+    else
+      set(8, size - 15 + i, dark)
+    end
+  end
+  set(8, size - 8, true)
+
+  -- data: two columns at a time from the right, up and down in turns
+  local bytes = qrBytes(text)
+  local bit = 0
+  local up = true
+  local right = size - 1
+  while right > 0 do
+    if right == 6 then
+      right = 5 -- skip the timing column
+    end
+    for i = 0, size - 1 do
+      local y = up and size - 1 - i or i
+      for x = right, right - 1, -1 do
+        local n = y * size + x + 1
+        if m[n] == -1 then
+          local v = bytes[math.floor(bit / 8) + 1] or 0
+          v = math.floor(v / 2 ^ (7 - bit % 8)) % 2
+          if (x + y) % 2 == 0 then
+            v = 1 - v -- mask 0
+          end
+          m[n] = v
+          bit = bit + 1
+        end
+      end
+    end
+    up = not up
+    right = right - 2
+  end
+  return m
+end
+
+local function updateQr(now)
+  if qr and (now - qrTime < 300 or (math.abs(gpsLat - qrLat) < 0.00005
+    and math.abs(gpsLon - qrLon) < 0.00005)) then
+    return
+  end
+  qrLat, qrLon, qrTime = gpsLat, gpsLon, now
+  qr = buildQr(string.format("https://maps.google.com/?q=%.5f,%.5f", gpsLat, gpsLon))
+end
+
+local function drawQr(left, top)
+  for y = 0, QR_SIZE - 1 do
+    local from = nil
+    for x = 0, QR_SIZE do
+      local dark = x < QR_SIZE and qr[y * QR_SIZE + x + 1] == 1
+      if dark and not from then
+        from = x
+      elseif from and not dark then
+        lcd.drawFilledRectangle(left + from * 2, top + y * 2, (x - from) * 2, 2, FORCE)
+        from = nil
+      end
+    end
+  end
+end
+
+local COMPASS = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" }
+
+-- Distance in metres and compass bearing from the takeoff point
+local function fromHome()
+  local y = (gpsLat - homeLat) * 111320
+  local x = (gpsLon - homeLon) * 111320 * math.cos(math.rad(gpsLat))
+  local dist = math.sqrt(x * x + y * y)
+  if dist < 1 then
+    return 0, 0
+  end
+  local deg = math.deg(math.acos(math.max(-1, math.min(1, y / dist))))
+  if x < 0 then
+    deg = 360 - deg
+  end
+  return math.floor(dist + 0.5), math.floor(deg + 0.5) % 360
+end
+
+local function drawGpsPage(now)
+  lcd.clear()
+  if not gpsLat then
+    lcd.drawText(2, 2, "NO POSITION", MIDSIZE)
+    lcd.drawText(2, 20, "Needs a GPS on the drone", SMLSIZE)
+    lcd.drawText(2, 30, "and flight.lua, see the", SMLSIZE)
+    lcd.drawText(2, 40, "README", SMLSIZE)
+    lcd.drawText(2, 54, "PAGE = VTX page", SMLSIZE)
+    return
+  end
+  if homeLat then
+    local dist, deg = fromHome()
+    local text = dist .. "m"
+    if dist > 9999 then
+      text = math.floor(dist / 1000) .. "km"
+    end
+    lcd.drawText(1, 1, text, MIDSIZE)
+    lcd.drawText(1, 15, COMPASS[math.floor((deg + 22.5) / 45) % 8 + 1] .. " "
+      .. deg .. " deg", SMLSIZE)
+    lcd.drawText(1, 24, "from takeoff", SMLSIZE)
+  else
+    lcd.drawText(1, 1, "GPS", MIDSIZE)
+    lcd.drawText(1, 15, "Takeoff not", SMLSIZE)
+    lcd.drawText(1, 24, "known", SMLSIZE)
+  end
+  lcd.drawText(1, 36, gpsWhen, SMLSIZE)
+  lcd.drawText(1, 46, string.format("%.5f", gpsLat), SMLSIZE)
+  lcd.drawText(1, 55, string.format("%.5f", gpsLon), SMLSIZE)
+  updateQr(now)
+  drawQr(LCD_W - 2 * QR_SIZE - 2, 3)
+end
+
+local PAGE_FINDER, PAGE_GPS, PAGE_VTX = 1, 2, 3
+local page = PAGE_FINDER
+
+-- Returns 1 or -1 when a page key was pressed, else nil.
+local function pageKey(event)
+  if event == 0 then
+    return nil
+  elseif event == EVT_VIRTUAL_NEXT_PAGE then
+    return 1
+  elseif event == EVT_VIRTUAL_PREV_PAGE then
+    return -1
+  end
+  return nil
 end
 
 local VTX_TITLE = {
@@ -528,7 +819,8 @@ local function drawVtxPage()
 end
 
 local function init()
-  vtxSet("on", "PAGE = VTX page")
+  vtxSet("on", "PAGE = GPS, VTX")
+  loadGps()
   lookupSensors()
 end
 
@@ -544,8 +836,8 @@ local function run(event)
     drawLeaving()
     return 0
   end
-  if onVtxPage and event == EVT_VIRTUAL_EXIT then
-    onVtxPage = false
+  if page ~= PAGE_FINDER and event == EVT_VIRTUAL_EXIT then
+    page = PAGE_FINDER
     event = 0
   end
   if event == EVT_VIRTUAL_EXIT and not leaving then
@@ -559,15 +851,18 @@ local function run(event)
     return 0
   end
 
-  if isPageKey(event) then
-    onVtxPage = not onVtxPage
-    if onVtxPage and vtxState == "on" then
+  local turn = pageKey(event)
+  if turn then
+    page = (page - 1 + turn) % 3 + 1
+    if page == PAGE_VTX and vtxState == "on" then
       vtxMsg = nil -- drop the start hint and old messages
     end
-  elseif onVtxPage then
+  elseif page == PAGE_VTX then
     if event == EVT_VIRTUAL_ENTER then
       vtxToggle()
     end
+  elseif page == PAGE_GPS then
+    -- no other keys on this page
   elseif event == EVT_VIRTUAL_NEXT or event == EVT_VIRTUAL_PREV then
     srcIdx = srcIdx % #sources + 1
     resetStats()
@@ -578,6 +873,7 @@ local function run(event)
   local now = getTime()
   if now >= nextLookup then
     lookupSensors()
+    readGps()
     nextLookup = now + 100
   end
 
@@ -614,8 +910,11 @@ local function run(event)
     nextSample = now + SAMPLE_TICKS
   end
 
-  if onVtxPage then
+  if page == PAGE_VTX then
     drawVtxPage()
+    return 0
+  elseif page == PAGE_GPS then
+    drawGpsPage(now)
     return 0
   end
 

@@ -5,7 +5,8 @@ like a Geiger counter: the stronger the signal from your drone's receiver, the
 faster and higher the beeps.
 
 It uses the ELRS / Crossfire link you already fly with, so the drone needs no
-GPS and no extra hardware.
+GPS and no extra hardware. If the drone does have GPS, an extra page shows its
+last position.
 
 ## Requirements
 
@@ -58,7 +59,7 @@ some of the signal, so it is usually strongest when you face the drone.
 
 | Key | Finder page | VTX page |
 |---|---|---|
-| **PAGE** | Open the VTX page | Back to the finder |
+| **PAGE** | Next page: finder, GPS, VTX | Next page |
 | **ENTER** | Sound on / off | VTX off / back on |
 | **RTN** | Exit (turns the VTX back on first) | Back to the finder |
 | **Wheel** | Switch signal source, TX / RX | - |
@@ -81,6 +82,22 @@ because the radio's dynamic power does not change it.
 **RX** (`1RSS` / `2RSS`) is how well the drone hears the radio. Use it if TX
 gives strange readings.
 
+## GPS page (optional)
+
+Needs a GPS on the drone. Press **PAGE** once to open it. It shows:
+
+- the distance and compass direction from the **takeoff point** to the drone
+- the coordinates, and whether they are `LIVE`, `LAST SEEN` or saved earlier
+- a QR code: scan it with your phone to open the position in Google Maps
+
+The radio has no GPS or compass, so it does not know where you are now. Go back to
+the takeoff point and use your phone's compass, or scan the QR code and let the
+phone guide you. The phone needs internet or an offline map.
+
+For a drone that is already out of range, install
+[Flight Report](../flight-report/) before you fly. It saves the position when the
+link is lost. Without it, only a live position can be shown.
+
 ## VTX page (optional)
 
 A VTX is cooled by moving air, so it can overheat while the drone lies on the
@@ -89,7 +106,7 @@ ground. Turning it off also saves battery, which gives you more time to search.
 If your goggles still show a picture, look at it before turning the VTX off. It
 may show where the drone is.
 
-1. Press **PAGE** to open the VTX page.
+1. Press **PAGE** twice to open the VTX page.
 2. Press **ENTER**. If `Armed? ... ENTER=yes` appears, make sure the drone is
    disarmed, then press **ENTER** again within 5 seconds.
 3. Wait for the result:
@@ -140,6 +157,7 @@ Edit these values at the top of `fpv-finder.lua`:
 
 ## Status
 
-The finder page has been run on a RadioMaster Pocket. The VTX page has been
+The finder page has been run on a RadioMaster Pocket. The GPS page has been tested
+only with simulated flights, its QR codes with a decoder. The VTX page has been
 tested only against a simulated Betaflight, not yet confirmed on a real drone.
 Try it on the bench, with the propellers off, before you rely on it.
