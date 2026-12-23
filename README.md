@@ -7,6 +7,7 @@ Lua tools for EdgeTX radios, made for FPV pilots.
 | Tool | What it does |
 |---|---|
 | [FPV Finder](fpv-finder/) | Finds a lost drone by the signal strength of its ELRS / Crossfire link. The closer you get, the faster and higher the beeps. No GPS needed. |
+| [Pocket FPV](pocket-fpv/) | Tiny FPV simulators on the radio's own screen: an open freestyle world with tricks and combos, and gate racing with lap times. |
 
 ## Install
 
